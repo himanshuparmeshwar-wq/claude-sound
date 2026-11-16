@@ -11,7 +11,7 @@ peak alignment, mix checks and transcripts.
 
 `server.py --selftest` checks the setup without Claude.
 """
-import glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request, wave
+import glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request, wave
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -39,8 +39,10 @@ PRESETS = {"mix": "MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 
 SFX_PEAK_DB = -16    # default peak for a placed short sound
 MUSIC_LEVEL_DB = -8  # default clip level for long files (music beds)
 LONG_FILE = 8.0      # seconds: longer files default to align="start" and the music level
-SWELL_NAMES = re.compile(r"whoosh|woosh|swoosh|swish|swipe|pass.?by|fly.?by", re.I)  # align="auto": loudest moment on the cue
-HIT_NAMES = re.compile(r"impact|hit|boom|thud|sub|drop|click|pop|tap|knock|punch|slam|button|kick|snare|clap|stomp", re.I)
+def _words(w):  # whole words: letters may not touch them ("subtle" is not "sub"); digits, _ and spaces may
+    return re.compile(rf"(?<![a-z])({w})(e?s|[pmt]?ing|[pmt]?ed)?(?![a-z])", re.I)
+SWELL_NAMES = _words(r"whoosh|woosh|swoosh|swish|swipe|riser?|rising|reverse|suck ?back|build ?up|build|pass ?by|fly ?by")
+HIT_NAMES = _words(r"impact|hit|boom|thud|sub|drop|click|pop|tap|knock|punch|slam|button|kick|snare|clap|stomp")
 
 INSTRUCTIONS = """Claude Sound drives the Premiere Pro project that is open right now, through the Claude Sound panel
 (Window > Extensions > Claude Sound). Times accept seconds (192.5) or the timecode Premiere shows (00:03:12:05).
@@ -126,7 +128,7 @@ def secs(v, q):
         h, m, sec, f = map(int, p)
         nom = round(q["fps"])
         n = (h * 3600 + m * 60 + sec) * nom + f
-        D = dropframe(q) or (nom // 15 if ";" in s and nom in (30, 60) else 0)  # "HH:MM:SS;FF" is drop-frame
+        D = dropframe(q) or dropframe({**q, "drop": ";" in s})  # "HH:MM:SS;FF" is drop-frame (only at 29.97 / 59.94)
         if D:
             mins = h * 60 + m
             n -= D * (mins - mins // 10)
@@ -267,7 +269,8 @@ def probe_durs(paths):
             out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
                                  capture_output=True, text=True).stdout.strip()
             return round(float(out), 3) if re.fullmatch(r"[\d.]+", out) else 0.0
-    keys = {p: key(p) for p in map(Path, paths)}
+    ps = [Path(p) for p in paths]
+    keys = {p: key(p) for p in ps}
     todo = [p for p, k in keys.items() if k not in _durs]
     if todo:
         with ThreadPoolExecutor(8) as ex:
@@ -275,7 +278,7 @@ def probe_durs(paths):
                 _durs[keys[p]] = d
         STATE.mkdir(exist_ok=True)
         f.write_text(json.dumps(_durs))
-    return [_durs[k] for k in keys.values()]
+    return [_durs[keys[p]] for p in ps]  # one per input, in order, duplicates included
 
 
 def probe_dur(p):
@@ -310,9 +313,13 @@ def motion(path):
     rate = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(p)],
                           capture_output=True, text=True).stdout.strip()
     n, _, den = rate.partition("/")
-    fps = float(n) / float(den or 1)
+    try:
+        fps = float(n) / float(den or 1)
+    except ValueError:
+        raise RuntimeError(f"can't read the frame rate of {p.name}: is it a damaged or unfinished render?")
+    errf = tempfile.TemporaryFile()  # not a pipe: a damaged file can write more errors than a pipe holds
     proc = subprocess.Popen(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(p), "-vf", "scale=128:72,format=gray",
-                             "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=errf)
     size, parts, prev = 72 * 128, [np.zeros(1, np.float32)], None
     while True:  # 256 frames at a time instead of the whole source in memory
         buf = proc.stdout.read(size * 256)
@@ -324,8 +331,11 @@ def motion(path):
         if len(x) > 1:
             parts.append(np.abs(np.diff(x, axis=0)).mean((1, 2)))
         prev = x[-1:]
-    err = proc.stderr.read().decode(errors="replace")
-    if proc.wait() or prev is None:
+    code = proc.wait()
+    errf.seek(0)
+    err = errf.read().decode(errors="replace")
+    errf.close()
+    if code or prev is None:
         raise RuntimeError(f"could not decode {p.name}: {err.strip()[-300:]}")
     d = np.concatenate(parts)
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -389,18 +399,34 @@ def analyze(path):
         raise RuntimeError(f"{p.name}: no audio stream")
     hop = round(sr / 100)
     T = hop / sr  # 10 ms frames
-    # every channel at the file's own rate: a mono downmix hides one-sided hits (-3 dB) and cancels out-of-phase ones
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-t", "600", "-i", str(p), "-f", "f32le", "-"],
-                         capture_output=True, check=True).stdout
-    x = np.frombuffer(raw, np.float32)
-    x = x[: len(x) // ch * ch].reshape(-1, ch)
-    n = len(x) // hop
+    # every channel at the file's own rate: a mono downmix hides one-sided hits (-3 dB) and cancels out-of-phase ones.
+    # Read 10 s at a time so a long music bed never sits in memory whole.
+    errf = tempfile.TemporaryFile()
+    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-t", "600", "-i", str(p), "-f", "f32le", "-"],
+                            stdout=subprocess.PIPE, stderr=errf)
+    fbytes, carry, envs, pks, mags = hop * ch * 4, b"", [], [], []
+    while True:
+        buf = proc.stdout.read(fbytes * 1000)
+        if not buf:
+            break
+        buf = carry + buf
+        use = len(buf) // fbytes * fbytes
+        carry = buf[use:]
+        fr = np.frombuffer(buf[:use], np.float32).reshape(-1, hop, ch)
+        envs.append(20 * np.log10(np.sqrt((fr ** 2).mean(1)).max(1) + 1e-9))  # 10 ms RMS, loudest channel
+        a_ = np.abs(fr)
+        pks.append(20 * np.log10(a_.max((1, 2)) + 1e-9))                       # 10 ms sample peak, any channel
+        mags.append(a_.max(2).reshape(-1).astype(np.float16))                  # per-sample level, for attacks
+    code = proc.wait()
+    errf.close()
+    if code:
+        raise RuntimeError(f"{p.name}: ffmpeg could not decode it")
+    env, pk = np.concatenate(envs or [np.zeros(0)]), np.concatenate(pks or [np.zeros(0)])
+    mag = np.concatenate(mags or [np.zeros(0, np.float16)])
+    n = len(env)
     if n < 2:
         raise RuntimeError(f"{p.name}: no audio")
-    fr = x[: n * hop].reshape(n, hop, ch)
-    env = 20 * np.log10(np.sqrt((fr ** 2).mean(1)).max(1) + 1e-9)  # 10 ms RMS, loudest channel
-    pk = 20 * np.log10(np.abs(fr).max((1, 2)) + 1e-9)              # 10 ms sample peak, any channel
-    mag = np.abs(x).max(1)
+    samples = n * hop + len(carry) // (4 * ch)
     on = env > max(env.max() - 30, -60)
     edges = np.flatnonzero(np.diff(np.r_[0, on.astype(np.int8), 0])).reshape(-1, 2).tolist()
     runs = []
@@ -423,7 +449,7 @@ def analyze(path):
             at, sharp = attack(a, b)
             segs.append({"start": round(a * T, 3), "end": round(b * T, 3), "peak_t": round((a + int(np.argmax(env[a:b]))) * T, 3),
                          "attack_t": at, "sharp": sharp, "peak_db": round(float(pk[a:b].max()), 1)})
-    dur = len(x) / sr
+    dur = samples / sr
     if dur >= 599:
         dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
                                    capture_output=True, text=True).stdout.strip() or dur)
