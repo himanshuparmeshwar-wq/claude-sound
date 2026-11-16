@@ -500,14 +500,16 @@ def prepare(it, q, busy, allowed, label):
     if start < 0:
         raise ValueError(f"would start {-start:.2f}s before the sequence")
 
+    snap = round(start * q["fps"]) / q["fps"]  # where Premiere will put it: host.jsx snaps starts to the frame grid
+
     def free(n):
-        return all(e <= start + 0.01 or s >= start + dur - 0.01 for s, e in busy.get(n, []))
+        return all(e <= snap + 0.01 or s >= snap + dur - 0.01 for s, e in busy.get(n, []))
     trk = int(it["track"]) if it.get("track") else next((n for n in allowed if free(n)), None)
     if trk is None:
         raise ValueError(f"no free track among A{allowed} at {tc(start, q)}: allow more tracks")
     if not free(trk):
         raise ValueError(f"A{trk} is not empty at {tc(start, q)}")
-    busy.setdefault(trk, []).append((start, start + dur))
+    busy.setdefault(trk, []).append((snap, snap + dur))
     if it.get("level_db") is not None:
         level = float(it["level_db"])
     elif it.get("peak_db") is not None or not long:
