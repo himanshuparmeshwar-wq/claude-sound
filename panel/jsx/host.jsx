@@ -118,23 +118,32 @@ $.claudeSound = (function () {
         if (!b) throw new Error('could not create the bin "' + name + '"');
         return b;
     }
-    function findItem(bin, path, fileName) {
+    function samePath(a, b) { return a === b || safe(function () { return File(a).fsName === File(b).fsName; }, false); }
+    // Only the exact file: two packs often ship the same file name ("Whoosh 01.wav") with different sounds.
+    function findItem(bin, path) {
         for (var i = 0; i < bin.children.numItems; i++) {
             var it = bin.children[i];
             if (it.type === ProjectItemType.BIN) continue;
-            var mp = safe(function () { return it.getMediaPath(); }, '');
-            if (mp === path || (fileName && it.name === fileName && mp.slice(-fileName.length) === fileName)) return it;
+            if (samePath(safe(function () { return it.getMediaPath(); }, ''), path)) return it;
         }
         return null;
     }
     function importItem(bin, path, fileName) {
-        var it = findItem(bin, path, fileName);
+        var it = findItem(bin, path), before = {}, i, fresh = [];
         if (it) return it;
         if (!File(path).exists) throw new Error('file not found: ' + path);
+        for (i = 0; i < bin.children.numItems; i++) before[bin.children[i].nodeId] = true;
         app.project.importFiles([path], true, bin, false);
-        it = findItem(bin, path, fileName);
-        if (!it) throw new Error('Premiere did not import ' + path);
-        return it;
+        it = findItem(bin, path);
+        if (it) return it;
+        // Premiere can report the path in another form (Unicode, symlinks): take what this import added to the bin
+        for (i = 0; i < bin.children.numItems; i++) {
+            var c = bin.children[i];
+            if (!before[c.nodeId] && c.type !== ProjectItemType.BIN) fresh.push(c);
+        }
+        if (fresh.length === 1) return fresh[0];
+        for (i = 0; i < fresh.length; i++) if (fresh[i].name === fileName) return fresh[i];
+        throw new Error('Premiere did not import ' + path);
     }
 
     function placeOne(s, bin, it) {
@@ -178,6 +187,15 @@ $.claudeSound = (function () {
         return out;
     }
 
+    // Does the Timeline show drop-frame timecode (HH:MM:SS;FF)? Asked of the QE timecode string, then the display format
+    // (102 = 29.97 drop, 106 = 59.94 drop). null = unknown: server.py then reads ';' in typed timecode as drop-frame.
+    function dropFrame(s) {
+        var qeTc = safe(function () { app.enableQE(); return String(qe.project.getActiveSequence().CTI.timecode); }, '');
+        if (/[:;]\d+$/.test(qeTc)) return qeTc.indexOf(';') >= 0;
+        var f = safe(function () { return Number(s.getSettings().videoDisplayFormat); }, NaN);
+        return isNaN(f) ? null : (f === 102 || f === 106);
+    }
+
     // ── api ──────────────────────────────────────────────────────────────────
     api.status = function () {
         var p = app.project, o = { premiere: app.version, project: p.name, projectPath: p.path };
@@ -186,7 +204,7 @@ $.claudeSound = (function () {
         o.sequence = {
             name: s.name, id: s.sequenceID, fps: fps(s), duration: r3(ticksToSec(s.end)), zero: r3(ticksToSec(s.zeroPoint)),
             playhead: sec(s.getPlayerPosition()), width: s.frameSizeHorizontal, height: s.frameSizeVertical,
-            audioTracks: s.audioTracks.numTracks, videoTracks: s.videoTracks.numTracks
+            audioTracks: s.audioTracks.numTracks, videoTracks: s.videoTracks.numTracks, drop: dropFrame(s)
         };
         o.tracks = [];
         var tr = tracksOf(s);
@@ -287,11 +305,12 @@ $.claudeSound = (function () {
         var s = seq(), oldIn = s.getInPointAsTime(), oldOut = s.getOutPointAsTime(), zero = srcTime(0), r;
         var setIn = function (v) { s.setInPoint(v); }, getIn = function () { return s.getInPointAsTime(); };
         var setOut = function (v) { s.setOutPoint(v); }, getOut = function () { return s.getOutPointAsTime(); };
-        setTime(setIn, getIn, zero);
-        if (!setTime(setOut, getOut, frameTime(s, a.end)) || !setTime(setIn, getIn, frameTime(s, a.start)))
-            throw new Error('could not set the sequence in/out points');
-        try { r = s.exportAsMediaDirect(a.path, a.preset, app.encoder.ENCODE_IN_TO_OUT); }
-        finally { setTime(setIn, getIn, zero); setTime(setOut, getOut, oldOut); setTime(setIn, getIn, oldIn); }
+        try { // the editor's own In/Out come back whatever fails in between
+            setTime(setIn, getIn, zero);
+            if (!setTime(setOut, getOut, frameTime(s, a.end)) || !setTime(setIn, getIn, frameTime(s, a.start)))
+                throw new Error('could not set the sequence in/out points');
+            r = s.exportAsMediaDirect(a.path, a.preset, app.encoder.ENCODE_IN_TO_OUT);
+        } finally { setTime(setIn, getIn, zero); setTime(setOut, getOut, oldOut); setTime(setIn, getIn, oldIn); }
         return { result: String(r) };
     };
 

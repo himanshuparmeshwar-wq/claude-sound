@@ -88,20 +88,49 @@
         if (!fs.existsSync(PASSES)) return [];
         return fs.readFileSync(PASSES, 'utf8').split('\n').map(function (l) { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean);
     }
+    // Undo the last pass made in the sequence that is open now (same rules as remove_clips(pass_id="last") in server.py).
     el('undo').onclick = function () {
-        var all = readPasses(), undone = {}, p = null, i;
-        all.forEach(function (e) { if (e.type === 'undo') undone[e.pass] = true; });
-        for (i = all.length - 1; i >= 0; i--) if (all[i].type === 'pass' && !undone[all[i].pass]) { p = all[i]; break; }
-        if (!p) return log('Nothing to undo.', 'dim');
-        var ids = (p.clips || []).map(function (c) { return c.id; });
-        host('removeClips', { ids: ids }, function (out) {
-            if (!out.ok) return log('Undo failed: ' + out.error, 'err');
+        host('status', {}, function (st) {
+            var sid = st.ok && st.result.sequence && st.result.sequence.id;
+            if (!sid) return log('Undo: click into the sequence in the Timeline first.', 'err');
+            var all = readPasses(), undone = {}, p = null, i;
+            all.forEach(function (e) { if (e.type === 'undo') undone[e.pass] = true; });
+            for (i = all.length - 1; i >= 0; i--)
+                if (all[i].type === 'pass' && !undone[all[i].pass] && all[i].sequence_id === sid) { p = all[i]; break; }
+            if (!p) return log('Nothing to undo in this sequence.', 'dim');
+            var clips = p.clips || [], removed = [];
             var finish = function (nm) {
                 fs.appendFileSync(PASSES, JSON.stringify({ type: 'undo', pass: p.pass, ts: new Date().toISOString(), by: 'panel' }) + '\n');
-                log('Undid pass ' + p.pass + ': removed ' + out.result.removed.length + ' clips' + (nm ? ', ' + nm + ' markers' : ''), 'note');
+                if (!removed.length && !nm && (clips.length || (p.markers || []).length))
+                    return log('Pass ' + p.pass + ': nothing of it is left in this sequence (deleted or moved by hand).', 'note');
+                log('Undid pass ' + p.pass + ': removed ' + removed.length + ' clips' + (nm ? ', ' + nm + ' markers' : ''), 'note');
             };
-            if (!(p.markers || []).length) return finish(0);
-            host('deleteMarkers', { guids: p.markers }, function (m) { finish(m.ok ? m.result.deleted : 0); });
+            var markers = function () {
+                if (!(p.markers || []).length) return finish(0);
+                host('deleteMarkers', { guids: p.markers }, function (m) { finish(m.ok ? m.result.deleted : 0); });
+            };
+            if (!clips.length) return markers();
+            host('removeClips', { ids: clips.map(function (c) { return c.id; }) }, function (out) {
+                if (!out.ok) return log('Undo failed: ' + out.error, 'err');
+                removed = out.result.removed.slice();
+                var left = clips.filter(function (c) { return removed.indexOf(c.id) < 0; });
+                if (!left.length) return markers();
+                // clip ids change when the project is reopened: find the rest by track + start + file
+                var tracks = left.map(function (c) { return c.track; }).filter(function (t, k, a) { return a.indexOf(t) === k; });
+                host('timeline', { tracks: tracks, markers: false }, function (tl) {
+                    var more = [];
+                    (tl.ok ? tl.result.clips : []).forEach(function (t) {
+                        left.forEach(function (c) {
+                            if (t.track === c.track && Math.abs(t.start - c.start) < 0.02 && t.path === c.path && more.indexOf(t.id) < 0) more.push(t.id);
+                        });
+                    });
+                    if (!more.length) return markers();
+                    host('removeClips', { ids: more }, function (o2) {
+                        if (o2.ok) removed = removed.concat(o2.result.removed);
+                        markers();
+                    });
+                });
+            });
         });
     };
 

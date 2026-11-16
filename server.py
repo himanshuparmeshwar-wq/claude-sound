@@ -13,6 +13,7 @@ peak alignment, mix checks and transcripts.
 """
 import glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request, wave
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,8 @@ PRESETS = {"mix": "MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 
 SFX_PEAK_DB = -16    # default peak for a placed short sound
 MUSIC_LEVEL_DB = -8  # default clip level for long files (music beds)
 LONG_FILE = 8.0      # seconds: longer files default to align="start" and the music level
+SWELL_NAMES = re.compile(r"whoosh|woosh|swoosh|swish|swipe|pass.?by|fly.?by", re.I)  # align="auto": loudest moment on the cue
+HIT_NAMES = re.compile(r"impact|hit|boom|thud|sub|drop|click|pop|tap|knock|punch|slam|button|kick|snare|clap|stomp", re.I)
 
 INSTRUCTIONS = """Claude Sound drives the Premiere Pro project that is open right now, through the Claude Sound panel
 (Window > Extensions > Claude Sound). Times accept seconds (192.5) or the timecode Premiere shows (00:03:12:05).
@@ -94,11 +97,21 @@ def current():
     return st, st["sequence"]
 
 
+def dropframe(q):
+    """Drop-frame count (2 at 29.97, 4 at 59.94) when the sequence displays drop-frame timecode, else 0."""
+    nom = round(q["fps"])
+    return nom // 15 if q.get("drop") and nom in (30, 60) and abs(q["fps"] - nom) > 0.01 else 0
+
+
 def tc(s, q):
-    """Seconds from sequence start -> the timecode Premiere displays."""
-    f, nom = round((s + q["zero"]) * q["fps"]), round(q["fps"])
-    ss, ff = divmod(max(f, 0), nom)
-    return f"{ss // 3600:02d}:{ss // 60 % 60:02d}:{ss % 60:02d}:{ff:02d}"
+    """Seconds from sequence start -> the timecode Premiere displays (HH:MM:SS;FF when the sequence is drop-frame)."""
+    f, nom, D = round((s + q["zero"]) * q["fps"]), round(q["fps"]), dropframe(q)
+    f = max(f, 0)
+    if D:  # frame count -> drop-frame labels: D labels skipped each minute except every tenth
+        ten, rem = divmod(f, nom * 600 - D * 9)
+        f += D * 9 * ten + (D * ((rem - D) // (nom * 60 - D)) if rem > D else 0)
+    ss, ff = divmod(f, nom)
+    return f"{ss // 3600:02d}:{ss // 60 % 60:02d}:{ss % 60:02d}{';' if D else ':'}{ff:02d}"
 
 
 def secs(v, q):
@@ -111,7 +124,13 @@ def secs(v, q):
     p = re.split(r"[:;]", s)
     if len(p) == 4:
         h, m, sec, f = map(int, p)
-        return ((h * 3600 + m * 60 + sec) * round(q["fps"]) + f) / q["fps"] - q["zero"]
+        nom = round(q["fps"])
+        n = (h * 3600 + m * 60 + sec) * nom + f
+        D = dropframe(q) or (nom // 15 if ";" in s and nom in (30, 60) else 0)  # "HH:MM:SS;FF" is drop-frame
+        if D:
+            mins = h * 60 + m
+            n -= D * (mins - mins // 10)
+        return n / q["fps"] - q["zero"]
     if len(p) in (2, 3):
         return sum(float(x) * 60 ** i for i, x in enumerate(reversed(p)))
     raise ValueError(f"can't read the time {v!r}")
@@ -228,25 +247,39 @@ def sound_dirs():
 _durs = None
 
 
-def probe_dur(p):
-    """Duration in seconds, cached per file (WAV headers are read directly, everything else goes through ffprobe)."""
+def probe_durs(paths):
+    """Durations in seconds, cached per file. WAV headers are read directly; everything else goes through ffprobe,
+    8 at a time. The cache is written once per call, not once per file."""
     global _durs
     f = STATE / "durations.json"
     if _durs is None:
         _durs = json.loads(f.read_text()) if f.exists() else {}
-    st = p.stat()
-    key = f"{p}|{st.st_size}|{int(st.st_mtime)}"
-    if key not in _durs:
+
+    def key(p):
+        st = p.stat()
+        return f"{p}|{st.st_size}|{int(st.st_mtime)}"
+
+    def measure(p):
         try:
             with wave.open(str(p)) as w:
-                _durs[key] = round(w.getnframes() / w.getframerate(), 3)
+                return round(w.getnframes() / w.getframerate(), 3)
         except Exception:
             out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
                                  capture_output=True, text=True).stdout.strip()
-            _durs[key] = round(float(out), 3) if re.fullmatch(r"[\d.]+", out) else 0.0
+            return round(float(out), 3) if re.fullmatch(r"[\d.]+", out) else 0.0
+    keys = {p: key(p) for p in map(Path, paths)}
+    todo = [p for p, k in keys.items() if k not in _durs]
+    if todo:
+        with ThreadPoolExecutor(8) as ex:
+            for p, d in zip(todo, ex.map(measure, todo)):
+                _durs[keys[p]] = d
         STATE.mkdir(exist_ok=True)
         f.write_text(json.dumps(_durs))
-    return _durs[key]
+    return [_durs[k] for k in keys.values()]
+
+
+def probe_dur(p):
+    return probe_durs([p])[0]
 
 
 def library():
@@ -260,7 +293,7 @@ def library():
                     continue
                 known.add(sp)
                 rel = p.relative_to(d)
-                rows.append({"path": sp, "kind": "music" if re.search(r"music|song|bgm|track", str(rel.parent), re.I) else "sfx",
+                rows.append({"path": sp, "kind": "music" if re.search(r"music|song|bgm|track", f"{d.name}/{rel.parent}", re.I) else "sfx",
                              "category": str(rel.parent) if str(rel.parent) != "." else d.name,
                              "dur": None, "peak_db": None, "source": name, "hay": f"{d.name} {rel}".lower()})
     return rows
@@ -278,10 +311,23 @@ def motion(path):
                           capture_output=True, text=True).stdout.strip()
     n, _, den = rate.partition("/")
     fps = float(n) / float(den or 1)
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(p), "-vf", "scale=128:72,format=gray",
-                          "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
-    x = np.frombuffer(raw, np.uint8).reshape(-1, 72, 128).astype(np.float32)
-    d = np.r_[0.0, np.abs(np.diff(x, axis=0)).mean((1, 2))]
+    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(p), "-vf", "scale=128:72,format=gray",
+                             "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    size, parts, prev = 72 * 128, [np.zeros(1, np.float32)], None
+    while True:  # 256 frames at a time instead of the whole source in memory
+        buf = proc.stdout.read(size * 256)
+        if not buf:
+            break
+        x = np.frombuffer(buf[: len(buf) // size * size], np.uint8).reshape(-1, 72, 128).astype(np.float32)
+        if prev is not None:
+            x = np.concatenate([prev, x])
+        if len(x) > 1:
+            parts.append(np.abs(np.diff(x, axis=0)).mean((1, 2)))
+        prev = x[-1:]
+    err = proc.stderr.read().decode(errors="replace")
+    if proc.wait() or prev is None:
+        raise RuntimeError(f"could not decode {p.name}: {err.strip()[-300:]}")
+    d = np.concatenate(parts)
     cache.parent.mkdir(parents=True, exist_ok=True)
     np.savez(cache, d=d.astype(np.float16), fps=fps)
     return d, fps
@@ -311,11 +357,9 @@ def motion_events(path, t0, t1):
 def project_rows():
     """Audio items already in the open Premiere project, wherever they came from (e.g. dragged in from a panel)."""
     rows = []
-    for it in bridge("projectItems", {"ext": sorted(AUDIO_EXT)}, timeout=120):
+    items = [it for it in bridge("projectItems", {"ext": sorted(AUDIO_EXT)}, timeout=120) if Path(it["path"]).exists()]
+    for it, dur in zip(items, probe_durs([it["path"] for it in items])):
         p = Path(it["path"])
-        if not p.exists():
-            continue
-        dur = probe_dur(p)
         rows.append({"path": str(p), "kind": "music" if dur >= 30 else "sfx", "category": f'project/{it["bin"] or "(root)"}',
                      "dur": dur, "peak_db": None, "source": "project", "hay": f'{it["bin"]} {it["name"]} {p.name}'.lower()})
     return rows
@@ -331,23 +375,32 @@ def analyze(path):
     if not p.exists():
         raise RuntimeError(f"file not found: {p}")
     st = p.stat()
-    key = f"{p}|{st.st_size}|{int(st.st_mtime)}"
+    key = f"v2|{p}|{st.st_size}|{int(st.st_mtime)}"  # v2: per-channel peaks + attacks (v1 entries were mono-downmixed)
     cache_file = STATE / "analysis.json"
     if _analysis is None:
         _analysis = json.loads(cache_file.read_text()) if cache_file.exists() else {}
     if key in _analysis:
         return _analysis[key]
-    sr, hop = 22050, 220
-    T = hop / sr  # ~10 ms frames
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-t", "600", "-i", str(p), "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+    info = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels",
+                           "-of", "csv=p=0", str(p)], capture_output=True, text=True).stdout.strip().split(",")
+    try:
+        sr, ch = int(info[0]), max(int(info[1]), 1)
+    except (ValueError, IndexError):
+        raise RuntimeError(f"{p.name}: no audio stream")
+    hop = round(sr / 100)
+    T = hop / sr  # 10 ms frames
+    # every channel at the file's own rate: a mono downmix hides one-sided hits (-3 dB) and cancels out-of-phase ones
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-t", "600", "-i", str(p), "-f", "f32le", "-"],
                          capture_output=True, check=True).stdout
     x = np.frombuffer(raw, np.float32)
+    x = x[: len(x) // ch * ch].reshape(-1, ch)
     n = len(x) // hop
     if n < 2:
         raise RuntimeError(f"{p.name}: no audio")
-    fr = x[: n * hop].reshape(n, hop)
-    env = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-9)  # 10 ms RMS
-    pk = 20 * np.log10(np.abs(fr).max(1) + 1e-9)            # 10 ms sample peak
+    fr = x[: n * hop].reshape(n, hop, ch)
+    env = 20 * np.log10(np.sqrt((fr ** 2).mean(1)).max(1) + 1e-9)  # 10 ms RMS, loudest channel
+    pk = 20 * np.log10(np.abs(fr).max((1, 2)) + 1e-9)              # 10 ms sample peak, any channel
+    mag = np.abs(x).max(1)
     on = env > max(env.max() - 30, -60)
     edges = np.flatnonzero(np.diff(np.r_[0, on.astype(np.int8), 0])).reshape(-1, 2).tolist()
     runs = []
@@ -356,8 +409,20 @@ def analyze(path):
             runs[-1][1] = b
         else:
             runs.append([a, b])
-    segs = [{"start": round(a * T, 3), "end": round(b * T, 3), "peak_t": round((a + int(np.argmax(env[a:b]))) * T, 3),
-             "peak_db": round(float(pk[a:b].max()), 1)} for a, b in runs if b - a >= 3]
+    def attack(a, b):
+        """First sample of the hit within 20 dB of its peak, and whether it arrives at once (a hit) or swells in."""
+        top = float(pk[a:b].max())
+        i = a * hop + int(np.argmax(mag[a * hop: b * hop] >= 10 ** ((top - 20) / 20)))
+        f = i // hop
+        jump = pk[f: f + 2].max() - pk[max(f - 3, 0): f].max(initial=-200) >= 12  # 12 dB up within 30 ms
+        rise = int(np.argmax(pk[f:b] >= top - 6)) * 10                             # ms from -20 dB to -6 dB of the peak
+        return round(i / sr, 4), bool(jump or rise <= 40)
+    segs = []
+    for a, b in runs:
+        if b - a >= 3:
+            at, sharp = attack(a, b)
+            segs.append({"start": round(a * T, 3), "end": round(b * T, 3), "peak_t": round((a + int(np.argmax(env[a:b]))) * T, 3),
+                         "attack_t": at, "sharp": sharp, "peak_db": round(float(pk[a:b].max()), 1)})
     dur = len(x) / sr
     if dur >= 599:
         dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
@@ -390,16 +455,22 @@ def prepare(it, q, busy, allowed, label):
     a1 = src_out if src_out is not None else info["dur"]
     if a1 - a0 < 0.02:
         raise ValueError("the source range is empty")
-    if seg:
-        peak_t, peak_db = seg["peak_t"], seg["peak_db"]
-    else:
+    if not seg:
         inside = [s for s in info["segments"] if a0 <= s["peak_t"] <= a1]
-        best = max(inside, key=lambda s: s["peak_db"]) if inside else info
-        peak_t, peak_db = min(max(best["peak_t"], a0), a1), best["peak_db"]
+        seg = max(inside, key=lambda s: s["peak_db"]) if inside else None
+    peak_t = min(max(seg["peak_t"] if seg else info["peak_t"], a0), a1)
+    attack_t = min(max(seg["attack_t"] if seg else a0, a0), a1)
+    peak_db = seg["peak_db"] if seg else info["peak_db"]
     dur = a1 - a0
     long = dur >= LONG_FILE
-    align = it.get("align") or ("start" if long else "peak")
-    start = at - {"start": 0.0, "peak": peak_t - a0, "end": dur}[align]
+    align = it.get("align") or ("start" if long else "auto")
+    if align == "auto":  # hits (impacts, clicks, pops) land on their attack; swells (whooshes) on their loudest moment.
+        name = "/".join(Path(path).parts[-2:])  # the file and its folder name first, the sound's shape when they say nothing
+        align = ("peak" if SWELL_NAMES.search(name) else "attack" if HIT_NAMES.search(name)
+                 else "attack" if seg is None or seg.get("sharp", True) else "peak")
+    if align not in ("start", "peak", "attack", "end"):
+        raise ValueError(f"align must be auto, attack, peak, start or end, not {align!r}")
+    start = at - {"start": 0.0, "peak": peak_t - a0, "attack": attack_t - a0, "end": dur}[align]
     if start < 0:
         raise ValueError(f"would start {-start:.2f}s before the sequence")
 
@@ -414,10 +485,12 @@ def prepare(it, q, busy, allowed, label):
     if it.get("level_db") is not None:
         level = float(it["level_db"])
     elif it.get("peak_db") is not None or not long:
+        if peak_db < -60:
+            raise ValueError(f"{Path(path).name} is silent (peak {peak_db} dBFS): pick another file or give level_db")
         level = float(it.get("peak_db", SFX_PEAK_DB)) - peak_db
     else:
         level = MUSIC_LEVEL_DB
-    send = {"path": path, "file_name": Path(path).name, "track": trk, "start": start, "dur": dur,
+    send = {"path": path, "file_name": Path(path).name, "track": trk, "start": start, "dur": dur, "align": align,
             "level_db": round(max(min(level, 15.0), -60.0), 1), "fade_in": float(it.get("fade_in") or 0),
             "fade_out": float(it.get("fade_out") or 0), "label": label, "name": it.get("name")}
     if src_in is not None or src_out is not None:
@@ -625,9 +698,9 @@ def search_library(query: str = "", kind: str = "sfx", category: str = "", sourc
     hits = [r for r in rows if all(w in r["hay"] for w in words)]
     if not hits:  # loosen to any word
         hits = [r for r in rows if any(w in r["hay"] for w in words)]
-    for r in hits:
-        if r["dur"] is None:
-            r["dur"] = probe_dur(Path(r["path"]))
+    need = [r for r in hits if r["dur"] is None]
+    for r, d in zip(need, probe_durs([r["path"] for r in need])):
+        r["dur"] = d
     if max_dur is not None:
         hits = [r for r in hits if r["dur"] <= max_dur]
     if min_dur is not None:
@@ -660,8 +733,8 @@ def sound_folders(add: list[str] | None = None, remove: list[str] | None = None)
 
 @mcp.tool()
 def analyze_audio(paths: list[str]):
-    """Measure sound files: duration, peak dBFS, when the loudest moment happens (peak_t) and the separate hits
-    (segments) inside multi-hit files. place_audio does this itself for alignment; call it to choose a segment."""
+    """Measure sound files: duration, peak dBFS (loudest channel), when the loudest moment happens (peak_t) and the
+    separate hits (segments) inside multi-hit files, each with its attack_t and whether it hits at once (sharp). place_audio does this itself for alignment; call it to choose a segment."""
     return {p: analyze(p) for p in paths[:20]}
 
 
@@ -732,8 +805,9 @@ def place_audio(items: list[dict], tracks: list[int] | None = None, label: str =
     items: [{path, at, ...}]
       path       a file from search_library (any wav/mp3/aif/m4a)
       at         the cue (seconds or "HH:MM:SS:FF")
-      align      "peak" (default under 8 s): the loudest moment lands on `at`, so a whoosh's swell or a hit's transient
-                 sits exactly on the cut; "start" (default for longer files and music); "end": the sound ends at `at` (risers)
+      align      "auto" (default under 8 s): a hit (impact, click, pop) lands its attack on `at`, a swell (whoosh)
+                 its loudest moment; or force "attack" | "peak"; "start" (default for longer files and music);
+                 "end": the sound ends at `at` (risers)
       segment    index from analyze_audio, to use one hit of a multi-hit file
       src_in / src_out / duration   use part of the file (seconds into the file); a music bed: duration = cue length
       peak_db    target peak of the placed sound in dBFS (default -16 for short sounds)
@@ -776,7 +850,7 @@ def place_audio(items: list[dict], tracks: list[int] | None = None, label: str =
         for (i, s), r in zip(sends, res):
             if r.get("ok"):
                 placed.append({"item": i, "id": r["id"], "track": r["track"], "at": tc(r["start"], q), "start": r["start"],
-                               "end": r["end"], "level_db": r["level_db"], "path": s["path"]})
+                               "end": r["end"], "level_db": r["level_db"], "align": s["align"], "path": s["path"]})
             else:
                 errors.append({"item": i, "error": r.get("error")})
     out = {"placed": [{k: v for k, v in p.items() if k != "path"} | {"file": Path(p["path"]).name} for p in placed], "errors": errors}
