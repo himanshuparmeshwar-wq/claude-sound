@@ -959,8 +959,10 @@ def run_extendscript(code: str):
 # ── selftest ───────────────────────────────────────────────────────────────
 def selftest():
     rows = []
-    for t in ("ffmpeg", "ffprobe", "whisper", "sips"):
+    for t in ("ffmpeg", "ffprobe", "sips"):
         rows.append((t, bool(shutil.which(t)), shutil.which(t) or "missing"))
+    rows.append(("whisper", True if shutil.which("whisper") else None,  # optional: only transcribe needs it
+                 shutil.which("whisper") or "not installed (optional, only for transcripts: brew install openai-whisper)"))
     for k in PRESETS:
         try:
             rows.append((f"preset {k}", True, Path(preset(k)).name))
